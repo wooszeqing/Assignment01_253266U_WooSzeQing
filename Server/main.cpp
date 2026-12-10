@@ -1,88 +1,367 @@
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <winsock2.h>
 #include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <ctype.h>
+#include <map>
+#include <string>
+#include "packet.h"
 
 #pragma comment(lib, "Ws2_32.lib")
 
-#define BUFLEN 1024
-#define PORT   7890
+#define PORT_NUMBER 7890
+#define RECV_SIZE   1024
 
-int main(void)
+// socket handle (= Session ID)  ->  bytes received but not yet a full packet
+static std::map<SOCKET, std::string> g_Clients;
+
+static std::map<SOCKET, std::string> g_Room;
+
+static void broadcast_room(const char* PacketID, const char* Data,
+	const std::string& Room, SOCKET Except = INVALID_SOCKET)
 {
-    WSADATA     wsaData;
-    SOCKET      ListenSocket, ClientSocket;
-    sockaddr_in ServerAddr, ClientAddr;
-    int         ClientAddrLen;
-    char        Buffer[BUFLEN];
-    int         Result;
+	for (auto& C : g_Clients)
+		if (C.first != Except && g_Room[C.first] == Room)
+			packet_send(C.first, PacketID, Data);
+}
 
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
-    {
-        printf("WSAStartup failed\n");
-        return 1;
-    }
+static const char HELP_TEXT[] =
+	"Commands:\n"
+	"  /help, /h                Show this help\n"
+	"  /list, /l                List connected session IDs\n"
+	"  /whisper ID msg, /w ID msg   Private message to one user\n"
+	"  /join NAME, /j NAME      Join (or create) a chat room\n"
+	"  /rooms, /r               List rooms and how many users are in each\n"
+	"  /quit, /q                Leave the chat\n"
+	"Any other text is sent to everyone.";
 
-    ListenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (ListenSocket == INVALID_SOCKET)
-    {
-        printf("socket failed: %d\n", WSAGetLastError());
-        WSACleanup();
-        return 1;
-    }
+// ------------------------------------------------------------- helpers
+static void broadcast(const char* PacketID, const char* Data, SOCKET Except = INVALID_SOCKET)
+{
+	for (auto& C : g_Clients)
+		if (C.first != Except)
+			packet_send(C.first, PacketID, Data);
+}
 
-    ServerAddr.sin_family = AF_INET;
-    ServerAddr.sin_port = htons(PORT);
-    ServerAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+static void send_error(SOCKET S, const char* Reason)
+{
+	char Out[MAX_PACKET_SIZE];
+	Out[0] = '\0';
+	packet_add_data(Out, "RES", "ERROR");
+	packet_add_data(Out, "REASON", Reason);
+	packet_send(S, "ERROR", Out);
+}
 
-    if (bind(ListenSocket, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr)) == SOCKET_ERROR)
-    {
-        printf("bind failed: %d\n", WSAGetLastError());
-        closesocket(ListenSocket);
-        WSACleanup();
-        return 1;
-    }
+static void remove_client(SOCKET S, fd_set& Master)
+{
+	if (g_Clients.find(S) == g_Clients.end()) return;
 
-    if (listen(ListenSocket, SOMAXCONN) == SOCKET_ERROR)
-    {
-        printf("listen failed: %d\n", WSAGetLastError());
-        closesocket(ListenSocket);
-        WSACleanup();
-        return 1;
-    }
+	shutdown(S, SD_SEND);
+	closesocket(S);
+	FD_CLR(S, &Master);
+	g_Clients.erase(S);
+	g_Room.erase(S); // Remove the client from the room mapping as well
+	printf("Client left: Session ID %d (%d connected)\n", (int)S, (int)g_Clients.size());
 
-    printf("Server listening on port %d...\n", PORT);
+	char Out[MAX_PACKET_SIZE];
+	Out[0] = '\0';
+	packet_add_data(Out, "ID", (int)S);
+	broadcast("LEFT", Out);
+}
 
-    ClientAddrLen = sizeof(ClientAddr);
-    ClientSocket = accept(ListenSocket, (SOCKADDR*)&ClientAddr, &ClientAddrLen);
-    if (ClientSocket == INVALID_SOCKET)
-    {
-        printf("accept failed: %d\n", WSAGetLastError());
-        closesocket(ListenSocket);
-        WSACleanup();
-        return 1;
-    }
-    printf("Client connected.\n");
+static void add_client(SOCKET C, fd_set& Master)
+{
+	FD_SET(C, &Master);
+	g_Clients[C] = "";
+	g_Room[C] = "lobby"; // Assign new clients to the "lobby" room by default
+	printf("New client: Session ID %d (%d connected)\n", (int)C, (int)g_Clients.size());
 
-    while (1)
-    {
-        memset(Buffer, 0, BUFLEN);
-        Result = recv(ClientSocket, Buffer, BUFLEN - 1, 0);
-        if (Result > 0)
-        {
-            printf("Received %d bytes: %s\n", Result, Buffer);
-            send(ClientSocket, Buffer, Result, 0);   // echo back
-        }
-        else
-        {
-            printf("Client disconnected.\n");
-            break;
-        }
-    }
+	char Out[MAX_PACKET_SIZE];
 
-    closesocket(ClientSocket);
-    closesocket(ListenSocket);
-    WSACleanup();
-    return 0;
+	// 1. Welcome to the new client
+	Out[0] = '\0';
+	packet_add_data(Out, "ID", (int)C);
+	packet_send(C, "WELCOME", Out);
+
+	// 2. Tell the new client who is already here
+	for (auto& Other : g_Clients)
+	{
+		if (Other.first == C) continue;
+		Out[0] = '\0';
+		packet_add_data(Out, "ID", (int)Other.first);
+		packet_send(C, "ALREADY", Out);
+	}
+
+	// 3. Tell everybody else about the new client
+	Out[0] = '\0';
+	packet_add_data(Out, "ID", (int)C);
+	broadcast("NEWCON", Out, C);
+}
+
+// ------------------------------------------------------- packet handlers
+static void handle_chat(SOCKET S, const char* Data)
+{
+	char Text[MAX_PACKET_SIZE];
+	int  Size = sizeof(Text);
+	packet_parser_data(Data, "TXT", Text, Size);
+	if (Size == 0) { send_error(S, "Empty message"); return; }
+	packet_clean_text(Text);
+
+	char Out[MAX_PACKET_SIZE];
+	Out[0] = '\0';
+	packet_add_data(Out, "FROM", (int)S);
+	packet_add_data(Out, "TXT", Text);
+	broadcast_room("CHAT", Out, g_Room[S]);          // everyone, including the sender
+}
+
+static void handle_whisper(SOCKET S, const char* Data)
+{
+	int  To = packet_parser_data(Data, "TO");
+	char Text[MAX_PACKET_SIZE];
+	int  Size = sizeof(Text);
+	packet_parser_data(Data, "TXT", Text, Size);
+
+	const char* Reason = NULL;
+	if (To <= 0 || Size == 0)                              Reason = "Bad whisper format";
+	else if (To == (int)S)                                 Reason = "You cannot whisper to yourself";
+	else if (g_Clients.find((SOCKET)To) == g_Clients.end()) Reason = "User not found";
+
+	char Out[MAX_PACKET_SIZE];
+	if (!Reason)
+	{
+		packet_clean_text(Text);
+		Out[0] = '\0';
+		packet_add_data(Out, "FROM", (int)S);
+		packet_add_data(Out, "TXT", Text);
+		if (!packet_send((SOCKET)To, "WHISPER", Out)) Reason = "Send failed";
+	}
+
+	Out[0] = '\0';
+	packet_add_data(Out, "RES", Reason ? "FAIL" : "SUCCESS");
+	packet_add_data(Out, "TO", To);
+	if (Reason) packet_add_data(Out, "REASON", Reason);
+	packet_send(S, "WHISPRES", Out);
+}
+
+static void handle_list(SOCKET S)
+{
+	std::string Ids;
+	for (auto& C : g_Clients)
+	{
+		if (!Ids.empty()) Ids += ' ';
+		Ids += std::to_string((int)C.first);
+	}
+	char Out[MAX_PACKET_SIZE];
+	Out[0] = '\0';
+	packet_add_data(Out, "RES", "SUCCESS");
+	packet_add_data(Out, "IDS", Ids.c_str());
+	packet_send(S, "LIST", Out);
+}
+
+static void handle_help(SOCKET S)
+{
+	char Out[MAX_PACKET_SIZE];
+	Out[0] = '\0';
+	packet_add_data(Out, "TXT", HELP_TEXT);
+	packet_send(S, "HELP", Out);
+}
+
+// this function checks if the room name is valid (1-16 characters, letters, digits, or underscores)
+static bool valid_room_name(const char* Name)
+{
+	size_t Len = strlen(Name);
+	if (Len == 0 || Len > 16) return false;
+	for (size_t i = 0; i < Len; i++)
+		if (!isalnum((unsigned char)Name[i]) && Name[i] != '_') return false;
+	return true;
+}
+
+// this function handles the JOIN command, allowing a client to join a room
+static void handle_join(SOCKET S, const char* Data)
+{
+	char Name[MAX_PACKET_SIZE];
+	int  Size = sizeof(Name);
+	packet_parser_data(Data, "ROOM", Name, Size);
+
+	const char* Reason = NULL;
+	if (Size == 0 || !valid_room_name(Name)) Reason = "Room name must be 1-16 letters, digits or _";
+	else if (g_Room[S] == Name)              Reason = "You are already in that room";
+
+	char Out[MAX_PACKET_SIZE];
+	if (!Reason)
+	{
+		Out[0] = '\0';
+		packet_add_data(Out, "ID", (int)S);
+		broadcast_room("ROOMLEFT", Out, g_Room[S], S);   // old room hears you leave
+		g_Room[S] = Name;
+		broadcast_room("ROOMJOIN", Out, Name, S);        // new room hears you arrive
+	}
+
+	Out[0] = '\0';
+	packet_add_data(Out, "RES", Reason ? "FAIL" : "SUCCESS");
+	if (Reason) packet_add_data(Out, "REASON", Reason);
+	else        packet_add_data(Out, "ROOM", Name);
+	packet_send(S, "JOINRES", Out);
+}
+
+// this function handles the ROOMS command, listing all rooms and their user counts
+static void handle_rooms(SOCKET S)
+{
+	std::map<std::string, int> Count;
+	for (auto& R : g_Room) Count[R.second]++;
+
+	std::string Txt;
+	for (auto& R : Count)
+	{
+		if (!Txt.empty()) Txt += ' ';
+		Txt += R.first + "(" + std::to_string(R.second) + ")";
+	}
+
+	char Out[MAX_PACKET_SIZE];
+	Out[0] = '\0';
+	packet_add_data(Out, "RES", "SUCCESS");
+	packet_add_data(Out, "ROOMS", Txt.c_str());
+	packet_send(S, "ROOMS", Out);
+}
+
+// Returns false if the client was removed (so the caller stops using it).
+static bool handle_packet(SOCKET S, const char* Packet, fd_set& Master)
+{
+	char ID[MAX_PACKET_SIZE], Data[MAX_PACKET_SIZE];
+	int  IDLen, DataLen;
+
+	printf("[%d] <- %s\n", (int)S, Packet);
+
+	if (packet_decode(Packet, ID, IDLen, Data, DataLen) < 0)
+	{
+		send_error(S, "Bad packet");
+		return true;
+	}
+
+	if      (strcmp(ID, "CHAT")  == 0) handle_chat(S, Data);
+	else if (strcmp(ID, "WHISP") == 0) handle_whisper(S, Data);
+	else if (strcmp(ID, "LIST")  == 0) handle_list(S);
+	else if (strcmp(ID, "HELP")  == 0) handle_help(S);
+	else if (strcmp(ID, "JOIN") == 0) handle_join(S, Data);
+	else if (strcmp(ID, "ROOMS") == 0) handle_rooms(S);
+	else if (strcmp(ID, "QUIT")  == 0)
+	{
+		char Out[MAX_PACKET_SIZE];
+		Out[0] = '\0';
+		packet_add_data(Out, "RES", "SUCCESS");
+		packet_send(S, "QUIT", Out);        // confirm to the quitter
+		remove_client(S, Master);           // also sends LEFT to the others
+		return false;
+	}
+	else send_error(S, "Unknown packet");
+
+	return true;
+}
+
+// ------------------------------------------------------------------ main
+int main(int argc, char** argv)
+{
+	int     Port = PORT_NUMBER;
+	WSADATA WsaData;
+
+	if (2 == argc) Port = atoi(argv[1]);
+	printf("Using port number : [%d]\n", Port);
+
+	if (WSAStartup(MAKEWORD(2, 2), &WsaData) != 0)
+	{
+		printf("WSAStartup() error!\n");
+		return 1;
+	}
+
+	SOCKET ServerSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (INVALID_SOCKET == ServerSocket)
+	{
+		printf("socket() error: %d\n", WSAGetLastError());
+		WSACleanup();
+		return 1;
+	}
+
+	SOCKADDR_IN ServerAddr = {};
+	ServerAddr.sin_family      = AF_INET;
+	ServerAddr.sin_port        = htons((u_short)Port);
+	ServerAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+	if (SOCKET_ERROR == bind(ServerSocket, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr)))
+	{
+		printf("bind() error: %d\n", WSAGetLastError());
+		closesocket(ServerSocket);
+		WSACleanup();
+		return 1;
+	}
+	if (SOCKET_ERROR == listen(ServerSocket, SOMAXCONN))
+	{
+		printf("listen() error: %d\n", WSAGetLastError());
+		closesocket(ServerSocket);
+		WSACleanup();
+		return 1;
+	}
+
+	fd_set ReadFds, TempFds;
+	FD_ZERO(&ReadFds);
+	FD_SET(ServerSocket, &ReadFds);
+	printf("Server is running. Waiting for clients...\n");
+
+	while (true)
+	{
+		TempFds = ReadFds;
+		int Ready = select(0, &TempFds, NULL, NULL, NULL);
+		if (SOCKET_ERROR == Ready)
+		{
+			printf("select() error: %d\n", WSAGetLastError());
+			break;
+		}
+
+		for (u_int i = 0; i < TempFds.fd_count; i++)
+		{
+			SOCKET Sock = TempFds.fd_array[i];
+
+			if (Sock == ServerSocket)
+			{   // new connection
+				SOCKADDR_IN ClientAddr;
+				int ClientLen = sizeof(ClientAddr);
+				SOCKET C = accept(ServerSocket, (SOCKADDR*)&ClientAddr, &ClientLen);
+				if (INVALID_SOCKET == C)
+				{
+					printf("accept() error: %d\n", WSAGetLastError());
+					continue;
+				}
+				if (ReadFds.fd_count >= FD_SETSIZE)
+				{   // fd_set is full: refuse politely
+					printf("Server full, refusing a connection.\n");
+					closesocket(C);
+					continue;
+				}
+				add_client(C, ReadFds);
+			}
+			else if (g_Clients.find(Sock) != g_Clients.end())
+			{   // data from an existing client
+				char Buf[RECV_SIZE];
+				int  R = recv(Sock, Buf, RECV_SIZE, 0);
+				if (R <= 0)
+				{   // closed (0) or error (<0)
+					remove_client(Sock, ReadFds);
+					continue;
+				}
+
+				std::string& Stream = g_Clients[Sock];
+				Stream.append(Buf, R);
+
+				char Packet[MAX_PACKET_SIZE];
+				while (packet_extract(Stream, Packet, MAX_PACKET_SIZE) > 0)
+				{
+					if (!handle_packet(Sock, Packet, ReadFds))
+						break;              // client removed, stop using Stream
+				}
+			}
+		}
+	}
+
+	closesocket(ServerSocket);
+	WSACleanup();
+	return 0;
 }
