@@ -97,9 +97,25 @@ static void handle_server_packet(const char* Packet)
 	}
 	else if (strcmp(ID, "JOINRES") == 0)
 	{
-		// join room result
-		if (get_text(Data, "RES") == "SUCCESS") Line = "You joined room: " + get_text(Data, "ROOM");
+		if (get_text(Data, "RES") == "SUCCESS")
+		{
+			Line = "You joined room: " + get_text(Data, "ROOM");
+			if (packet_parser_data(Data, "MASTER") == 1)
+				Line += "  (you are the room master)";
+		}
 		else Line = "Could not join: " + get_text(Data, "REASON");
+	}
+	else if (strcmp(ID, "SETPASSRES") == 0)
+	{
+		if (get_text(Data, "RES") == "SUCCESS")
+			Line = "Room password is now " + get_text(Data, "STATE");
+		else Line = "Could not set password: " + get_text(Data, "REASON");
+	}
+	else if (strcmp(ID, "MASTER") == 0)
+	{
+		int M = packet_parser_data(Data, "ID");
+		Line = (M == g_MyID) ? "You are now the room master"
+			: "ID " + std::to_string(M) + " is now the room master";
 	}
 	else if (strcmp(ID, "ROOMJOIN") == 0)
 		Line = "ID " + std::to_string(packet_parser_data(Data, "ID")) + " joined this room";
@@ -175,17 +191,35 @@ static void handle_input_line()
 	else if (Cmd == "/join" || Cmd == "/j") // join a room
 	{
 		// turns what the user typed into a room name, and sends it to the server
-		size_t M = Rest.find_first_not_of(' ');
-		if (M == std::string::npos) { print_message("Usage: /join roomname"); return; }
-		std::string Name = Rest.substr(M);
-		size_t E = Name.find(' ');
-		if (E != std::string::npos) Name = Name.substr(0, E);   // first word only
+		std::istringstream In(Rest);
+		std::string Name, Pass;
+		In >> Name >> Pass;
+		if (Name.empty()) { print_message("Usage: /join roomname [password]"); return; }
 
 		char Text[MAX_PACKET_SIZE];
 		strcpy_s(Text, sizeof(Text), Name.c_str());
 		packet_clean_text(Text);
 		packet_add_data(Out, "ROOM", Text);
+		if (!Pass.empty())
+		{
+			strcpy_s(Text, sizeof(Text), Pass.c_str());
+			packet_clean_text(Text);
+			packet_add_data(Out, "PASS", Text);
+		}
 		send_or_stop("JOIN", Out);
+	}
+	else if (Cmd == "/pass") // set a room password
+	{
+		std::istringstream In(Rest);
+		std::string Pass;
+		In >> Pass;
+		if (Pass.empty()) { print_message("Usage: /pass word   (or /pass off)"); return; }
+
+		char Text[MAX_PACKET_SIZE];
+		strcpy_s(Text, sizeof(Text), Pass.c_str());
+		packet_clean_text(Text);
+		packet_add_data(Out, "PASS", Text);
+		send_or_stop("SETPASS", Out);
 	}
 	else print_message("Unknown command. Type /help");
 }

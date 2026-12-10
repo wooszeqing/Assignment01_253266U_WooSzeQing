@@ -17,6 +17,9 @@ static std::map<SOCKET, std::string> g_Clients;
 
 static std::map<SOCKET, std::string> g_Room;
 
+static std::map<std::string, SOCKET>      g_RoomMaster;  // room -> master's session ID
+static std::map<std::string, std::string> g_RoomPass;    // room -> password
+
 static void broadcast_room(const char* PacketID, const char* Data,
 	const std::string& Room, SOCKET Except = INVALID_SOCKET)
 {
@@ -25,12 +28,43 @@ static void broadcast_room(const char* PacketID, const char* Data,
 			packet_send(C.first, PacketID, Data);
 }
 
+// returns true if there is at least one client in the room.
+static bool room_has_members(const std::string& Room)
+{
+	for (auto& R : g_Room)
+		if (R.second == Room) return true;
+	return false;
+}
+
+// call AFTER 'Left' is no longer in the room.
+static void fix_master(const std::string& Room, SOCKET Left)
+{
+	auto M = g_RoomMaster.find(Room);
+	if (M == g_RoomMaster.end() || M->second != Left) return;
+
+	for (auto& C : g_Room)
+	{
+		if (C.second == Room)
+		{
+			M->second = C.first;                  // next person becomes master
+			char Out[MAX_PACKET_SIZE];
+			Out[0] = '\0';
+			packet_add_data(Out, "ID", (int)C.first);
+			broadcast_room("MASTER", Out, Room);
+			return;
+		}
+	}
+	g_RoomMaster.erase(M);                        // room is empty
+	g_RoomPass.erase(Room);
+}
+
 static const char HELP_TEXT[] =
 	"Commands:\n"
 	"  /help, /h                Show this help\n"
 	"  /list, /l                List connected session IDs\n"
 	"  /whisper ID msg, /w ID msg   Private message to one user\n"
-	"  /join NAME, /j NAME      Join (or create) a chat room\n"
+	"  /join NAME [PASS]        Join (or create) a room; add the password if it has one\n"
+	"  /pass WORD | /pass off   Room master only: set or remove the room password\n"
 	"  /rooms, /r               List rooms and how many users are in each\n"
 	"  /quit, /q                Leave the chat\n"
 	"Any other text is sent to everyone.";
@@ -60,7 +94,9 @@ static void remove_client(SOCKET S, fd_set& Master)
 	closesocket(S);
 	FD_CLR(S, &Master);
 	g_Clients.erase(S);
-	g_Room.erase(S); // Remove the client from the room mapping as well
+	std::string OldRoom = g_Room[S];  // save the old room before erasing
+	g_Room.erase(S);				  // remove the client from the room mapping
+	fix_master(OldRoom, S);			  // fix the room master if needed
 	printf("Client left: Session ID %d (%d connected)\n", (int)S, (int)g_Clients.size());
 
 	char Out[MAX_PACKET_SIZE];
@@ -179,29 +215,80 @@ static bool valid_room_name(const char* Name)
 // this function handles the JOIN command, allowing a client to join a room
 static void handle_join(SOCKET S, const char* Data)
 {
-	char Name[MAX_PACKET_SIZE];
-	int  Size = sizeof(Name);
-	packet_parser_data(Data, "ROOM", Name, Size);
+	char Name[MAX_PACKET_SIZE], Pass[MAX_PACKET_SIZE];
+	int  NameSize = sizeof(Name), PassSize = sizeof(Pass);
+	packet_parser_data(Data, "ROOM", Name, NameSize);
+	packet_parser_data(Data, "PASS", Pass, PassSize);
 
 	const char* Reason = NULL;
-	if (Size == 0 || !valid_room_name(Name)) Reason = "Room name must be 1-16 letters, digits or _";
-	else if (g_Room[S] == Name)              Reason = "You are already in that room";
+	if (NameSize == 0 || !valid_room_name(Name))
+		Reason = "Room name must be 1-16 letters, digits or _";
+	else if (g_Room[S] == Name)
+		Reason = "You are already in that room";
+	else if (room_has_members(Name) && g_RoomPass.count(Name) &&
+		(PassSize == 0 || g_RoomPass[Name] != Pass))
+		Reason = "Wrong or missing password";
 
+	bool IsMaster = false;
 	char Out[MAX_PACKET_SIZE];
 	if (!Reason)
 	{
+		bool        IsNew = !room_has_members(Name);
+		std::string Old = g_Room[S];
+
 		Out[0] = '\0';
 		packet_add_data(Out, "ID", (int)S);
-		broadcast_room("ROOMLEFT", Out, g_Room[S], S);   // old room hears you leave
+		broadcast_room("ROOMLEFT", Out, Old, S);
 		g_Room[S] = Name;
-		broadcast_room("ROOMJOIN", Out, Name, S);        // new room hears you arrive
+		fix_master(Old, S);
+
+		if (IsNew && strcmp(Name, "lobby") != 0)
+		{
+			g_RoomMaster[Name] = S;
+			g_RoomPass.erase(Name);
+			IsMaster = true;
+		}
+		broadcast_room("ROOMJOIN", Out, Name, S);
 	}
 
 	Out[0] = '\0';
 	packet_add_data(Out, "RES", Reason ? "FAIL" : "SUCCESS");
 	if (Reason) packet_add_data(Out, "REASON", Reason);
-	else        packet_add_data(Out, "ROOM", Name);
+	else
+	{
+		packet_add_data(Out, "ROOM", Name);
+		packet_add_data(Out, "MASTER", IsMaster ? 1 : 0);
+	}
 	packet_send(S, "JOINRES", Out);
+}
+
+// this allows the room master to set or remove a password for the room
+static void handle_setpass(SOCKET S, const char* Data)
+{
+	std::string Room = g_Room[S];
+	char Pass[MAX_PACKET_SIZE];
+	int  PassSize = sizeof(Pass);
+	packet_parser_data(Data, "PASS", Pass, PassSize);
+
+	const char* Reason = NULL;
+	bool Remove = (PassSize == 0 || strcmp(Pass, "off") == 0);
+
+	if (Room == "lobby")                         Reason = "The lobby has no room master";
+	else if (g_RoomMaster[Room] != S)            Reason = "Only the room master can set a password";
+	else if (!Remove && !valid_room_name(Pass))  Reason = "Password must be 1-16 letters, digits or _";
+
+	if (!Reason)
+	{
+		if (Remove) g_RoomPass.erase(Room);
+		else        g_RoomPass[Room] = Pass;
+	}
+
+	char Out[MAX_PACKET_SIZE];
+	Out[0] = '\0';
+	packet_add_data(Out, "RES", Reason ? "FAIL" : "SUCCESS");
+	if (Reason) packet_add_data(Out, "REASON", Reason);
+	else        packet_add_data(Out, "STATE", Remove ? "OFF" : "ON");
+	packet_send(S, "SETPASSRES", Out);
 }
 
 // this function handles the ROOMS command, listing all rooms and their user counts
@@ -244,6 +331,7 @@ static bool handle_packet(SOCKET S, const char* Packet, fd_set& Master)
 	else if (strcmp(ID, "HELP")  == 0) handle_help(S);
 	else if (strcmp(ID, "JOIN") == 0) handle_join(S, Data);
 	else if (strcmp(ID, "ROOMS") == 0) handle_rooms(S);
+	else if (strcmp(ID, "SETPASS") == 0) handle_setpass(S, Data);
 	else if (strcmp(ID, "QUIT")  == 0)
 	{
 		char Out[MAX_PACKET_SIZE];
