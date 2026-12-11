@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <map>
 #include <string>
+#include <set>
 #include "packet.h"
 
 #pragma comment(lib, "Ws2_32.lib")
@@ -19,6 +20,8 @@ static std::map<SOCKET, std::string> g_Room;
 
 static std::map<std::string, SOCKET>      g_RoomMaster;  // room -> master's session ID
 static std::map<std::string, std::string> g_RoomPass;    // room -> password
+
+static std::map<std::string, std::set<SOCKET>> g_RoomBan;   // room -> kicked session IDs
 
 static void broadcast_room(const char* PacketID, const char* Data,
 	const std::string& Room, SOCKET Except = INVALID_SOCKET)
@@ -56,6 +59,7 @@ static void fix_master(const std::string& Room, SOCKET Left)
 	}
 	g_RoomMaster.erase(M);                        // room is empty
 	g_RoomPass.erase(Room);
+	g_RoomBan.erase(Room);                        // forget kicks when the room empties
 }
 
 static const char HELP_TEXT[] =
@@ -66,6 +70,7 @@ static const char HELP_TEXT[] =
 	"  /join NAME [PASS]        Join (or create) a room; add the password if it has one\n"
 	"  /pass WORD | /pass off   Room master only: set or remove the room password\n"
 	"  /rooms, /r               List rooms and how many users are in each\n"
+	"  /kick ID                 Room master only: remove a user from your room\n"
 	"  /quit, /q                Leave the chat\n"
 	"Any other text is sent to everyone.";
 
@@ -97,6 +102,7 @@ static void remove_client(SOCKET S, fd_set& Master)
 	std::string OldRoom = g_Room[S];  // save the old room before erasing
 	g_Room.erase(S);				  // remove the client from the room mapping
 	fix_master(OldRoom, S);			  // fix the room master if needed
+	for (auto& B : g_RoomBan) B.second.erase(S);  // Windows can reuse socket numbers
 	printf("Client left: Session ID %d (%d connected)\n", (int)S, (int)g_Clients.size());
 
 	char Out[MAX_PACKET_SIZE];
@@ -225,6 +231,8 @@ static void handle_join(SOCKET S, const char* Data)
 		Reason = "Room name must be 1-16 letters, digits or _";
 	else if (g_Room[S] == Name)
 		Reason = "You are already in that room";
+	else if (g_RoomBan.count(Name) && g_RoomBan[Name].count(S))
+		Reason = "You were kicked from that room";
 	else if (room_has_members(Name) && g_RoomPass.count(Name) &&
 		(PassSize == 0 || g_RoomPass[Name] != Pass))
 		Reason = "Wrong or missing password";
@@ -291,6 +299,45 @@ static void handle_setpass(SOCKET S, const char* Data)
 	packet_send(S, "SETPASSRES", Out);
 }
 
+// this allows the room master to kick a user from the room
+static void handle_kick(SOCKET S, const char* Data)
+{
+	int         Target = packet_parser_data(Data, "ID");
+	std::string Room = g_Room[S];
+
+	const char* Reason = NULL;
+	if (Room == "lobby")                                  Reason = "The lobby has no room master";
+	else if (g_RoomMaster[Room] != S)                     Reason = "Only the room master can kick";
+	else if (Target <= 0)                                 Reason = "Bad user ID";
+	else if (Target == (int)S)                            Reason = "You cannot kick yourself";
+	else if (g_Room.find((SOCKET)Target) == g_Room.end()) Reason = "User not found";
+	else if (g_Room[(SOCKET)Target] != Room)              Reason = "That user is not in your room";
+
+	char Out[MAX_PACKET_SIZE];
+	if (!Reason)
+	{
+		SOCKET T = (SOCKET)Target;
+		g_RoomBan[Room].insert(T);
+
+		Out[0] = '\0';
+		packet_add_data(Out, "ID", Target);
+		broadcast_room("ROOMLEFT", Out, Room, T);     // room hears them go
+		g_Room[T] = "lobby";
+		broadcast_room("ROOMJOIN", Out, "lobby", T);  // lobby hears them arrive
+
+		Out[0] = '\0';
+		packet_add_data(Out, "ROOM", Room.c_str());
+		packet_add_data(Out, "BY", (int)S);
+		packet_send(T, "KICKED", Out);                // tell the victim
+	}
+
+	Out[0] = '\0';
+	packet_add_data(Out, "RES", Reason ? "FAIL" : "SUCCESS");
+	packet_add_data(Out, "ID", Target);
+	if (Reason) packet_add_data(Out, "REASON", Reason);
+	packet_send(S, "KICKRES", Out);                   // answer to the master
+}
+
 // this function handles the ROOMS command, listing all rooms and their user counts
 static void handle_rooms(SOCKET S)
 {
@@ -332,6 +379,7 @@ static bool handle_packet(SOCKET S, const char* Packet, fd_set& Master)
 	else if (strcmp(ID, "JOIN") == 0) handle_join(S, Data);
 	else if (strcmp(ID, "ROOMS") == 0) handle_rooms(S);
 	else if (strcmp(ID, "SETPASS") == 0) handle_setpass(S, Data);
+	else if (strcmp(ID, "KICK") == 0) handle_kick(S, Data);
 	else if (strcmp(ID, "QUIT")  == 0)
 	{
 		char Out[MAX_PACKET_SIZE];

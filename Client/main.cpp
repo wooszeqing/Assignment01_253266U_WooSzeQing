@@ -123,6 +123,15 @@ static void handle_server_packet(const char* Packet)
 		Line = "ID " + std::to_string(packet_parser_data(Data, "ID")) + " left this room";
 	else if (strcmp(ID, "ROOMS") == 0)
 		Line = "Rooms: " + get_text(Data, "ROOMS");
+	else if (strcmp(ID, "KICKED") == 0)
+		Line = "You were kicked from room " + get_text(Data, "ROOM") + " by ID " +
+		std::to_string(packet_parser_data(Data, "BY")) + ". You are back in the lobby.";
+	else if (strcmp(ID, "KICKRES") == 0)
+	{
+		std::string Id = std::to_string(packet_parser_data(Data, "ID"));
+		if (get_text(Data, "RES") == "SUCCESS") Line = "Kicked ID " + Id;
+		else Line = "Could not kick: " + get_text(Data, "REASON");
+	}
 	else if (strcmp(ID, "ERROR") == 0)
 		Line = "Error: " + get_text(Data, "REASON");
 	else
@@ -141,12 +150,12 @@ static void send_or_stop(const char* PacketID, const char* Data)
 	}
 }
 
-static void handle_input_line()
+static void handle_input_line(const std::string& Typed)
 {
 	// trim leading spaces
-	size_t First = g_Input.find_first_not_of(' ');
+	size_t First = Typed.find_first_not_of(' ');
 	if (First == std::string::npos) return;
-	std::string Line = g_Input.substr(First);
+	std::string Line = Typed.substr(First);
 
 	char Out[MAX_PACKET_SIZE];
 	Out[0] = '\0';
@@ -221,6 +230,14 @@ static void handle_input_line()
 		packet_add_data(Out, "PASS", Text);
 		send_or_stop("SETPASS", Out);
 	}
+	else if (Cmd == "/kick")
+	{
+		char* End = NULL;
+		long  Id = strtol(Rest.c_str(), &End, 10);
+		if (End == Rest.c_str()) { print_message("Usage: /kick SessionID"); return; }
+		packet_add_data(Out, "ID", (int)Id);
+		send_or_stop("KICK", Out);
+	}
 	else print_message("Unknown command. Type /help");
 }
 
@@ -279,8 +296,10 @@ int main(int argc, char** argv)
 			if (Ch == '\r' || Ch == '\n')
 			{
 				putchar('\n');
-				handle_input_line();
-				g_Input.clear();
+				std::string Typed = g_Input;   // copy what was typed
+				g_Input.clear();               // clear BEFORE processing
+				handle_input_line(Typed);
+				printf("\r  \r");
 				if (g_Running) show_prompt();
 			}
 			else if (Ch == '\b')
