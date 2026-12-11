@@ -71,6 +71,7 @@ static const char HELP_TEXT[] =
 	"  /pass WORD | /pass off   Room master only: set or remove the room password\n"
 	"  /rooms, /r               List rooms and how many users are in each\n"
 	"  /kick ID                 Room master only: remove a user from your room\n"
+	"  /unkick ID               Room master only: let a kicked user rejoin your room\n"
 	"  /quit, /q                Leave the chat\n"
 	"Any other text is sent to everyone.";
 
@@ -338,6 +339,39 @@ static void handle_kick(SOCKET S, const char* Data)
 	packet_send(S, "KICKRES", Out);                   // answer to the master
 }
 
+static void handle_unkick(SOCKET S, const char* Data)
+{
+	int         Target = packet_parser_data(Data, "ID");
+	std::string Room = g_Room[S];
+
+	const char* Reason = NULL;
+	if (Room == "lobby")                       Reason = "The lobby has no room master";
+	else if (g_RoomMaster[Room] != S)          Reason = "Only the room master can unkick";
+	else if (Target <= 0)                      Reason = "Bad user ID";
+	else if (!g_RoomBan.count(Room) || !g_RoomBan[Room].count((SOCKET)Target))
+		Reason = "That user is not banned from this room";
+
+	char Out[MAX_PACKET_SIZE];
+	if (!Reason)
+	{
+		g_RoomBan[Room].erase((SOCKET)Target);
+
+		if (g_Clients.find((SOCKET)Target) != g_Clients.end())
+		{
+			Out[0] = '\0';
+			packet_add_data(Out, "ROOM", Room.c_str());
+			packet_add_data(Out, "BY", (int)S);
+			packet_send((SOCKET)Target, "UNKICKED", Out);   // tell the user they may rejoin
+		}
+	}
+
+	Out[0] = '\0';
+	packet_add_data(Out, "RES", Reason ? "FAIL" : "SUCCESS");
+	packet_add_data(Out, "ID", Target);
+	if (Reason) packet_add_data(Out, "REASON", Reason);
+	packet_send(S, "UNKICKRES", Out);
+}
+
 // this function handles the ROOMS command, listing all rooms and their user counts
 static void handle_rooms(SOCKET S)
 {
@@ -380,6 +414,7 @@ static bool handle_packet(SOCKET S, const char* Packet, fd_set& Master)
 	else if (strcmp(ID, "ROOMS") == 0) handle_rooms(S);
 	else if (strcmp(ID, "SETPASS") == 0) handle_setpass(S, Data);
 	else if (strcmp(ID, "KICK") == 0) handle_kick(S, Data);
+	else if (strcmp(ID, "UNKICK") == 0) handle_unkick(S, Data);
 	else if (strcmp(ID, "QUIT")  == 0)
 	{
 		char Out[MAX_PACKET_SIZE];

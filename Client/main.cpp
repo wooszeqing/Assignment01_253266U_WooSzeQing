@@ -132,6 +132,15 @@ static void handle_server_packet(const char* Packet)
 		if (get_text(Data, "RES") == "SUCCESS") Line = "Kicked ID " + Id;
 		else Line = "Could not kick: " + get_text(Data, "REASON");
 	}
+	else if (strcmp(ID, "UNKICKED") == 0)
+		Line = "ID " + std::to_string(packet_parser_data(Data, "BY")) + " allowed you back into room " +
+		get_text(Data, "ROOM") + ". Type /join " + get_text(Data, "ROOM") + " to return.";
+	else if (strcmp(ID, "UNKICKRES") == 0)
+	{
+		std::string Id = std::to_string(packet_parser_data(Data, "ID"));
+		if (get_text(Data, "RES") == "SUCCESS") Line = "ID " + Id + " may rejoin your room";
+		else Line = "Could not unkick: " + get_text(Data, "REASON");
+	}
 	else if (strcmp(ID, "ERROR") == 0)
 		Line = "Error: " + get_text(Data, "REASON");
 	else
@@ -230,13 +239,21 @@ static void handle_input_line(const std::string& Typed)
 		packet_add_data(Out, "PASS", Text);
 		send_or_stop("SETPASS", Out);
 	}
-	else if (Cmd == "/kick")
+	else if (Cmd == "/kick") // kick a user from the room
 	{
 		char* End = NULL;
 		long  Id = strtol(Rest.c_str(), &End, 10);
 		if (End == Rest.c_str()) { print_message("Usage: /kick SessionID"); return; }
 		packet_add_data(Out, "ID", (int)Id);
 		send_or_stop("KICK", Out);
+	}
+	else if (Cmd == "/unkick") // allow a user back into the room
+	{
+		char* End = NULL;
+		long  Id = strtol(Rest.c_str(), &End, 10);
+		if (End == Rest.c_str()) { print_message("Usage: /unkick SessionID"); return; }
+		packet_add_data(Out, "ID", (int)Id);
+		send_or_stop("UNKICK", Out);
 	}
 	else print_message("Unknown command. Type /help");
 }
