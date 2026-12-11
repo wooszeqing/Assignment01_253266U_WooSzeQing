@@ -72,6 +72,7 @@ static const char HELP_TEXT[] =
 	"  /rooms, /r               List rooms and how many users are in each\n"
 	"  /kick ID                 Room master only: remove a user from your room\n"
 	"  /unkick ID               Room master only: let a kicked user rejoin your room\n"
+	"  /lobby, /leave           Leave your room and go back to the lobby\n"
 	"  /quit, /q                Leave the chat\n"
 	"Any other text is sent to everyone.";
 

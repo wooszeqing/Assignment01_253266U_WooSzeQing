@@ -255,6 +255,11 @@ static void handle_input_line(const std::string& Typed)
 		packet_add_data(Out, "ID", (int)Id);
 		send_or_stop("UNKICK", Out);
 	}
+	else if (Cmd == "/lobby" || Cmd == "/leave")   // shortcut for /join lobby
+	{
+		packet_add_data(Out, "ROOM", "lobby");
+		send_or_stop("JOIN", Out);
+	}
 	else print_message("Unknown command. Type /help");
 }
 
