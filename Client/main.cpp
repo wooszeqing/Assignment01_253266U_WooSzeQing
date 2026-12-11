@@ -1,21 +1,27 @@
 #include <winsock2.h>
+#include <ws2tcpip.h>
+#include <conio.h>
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
-#include <ctype.h>
-#include <map>
-#include <set>
+#include <string.h>
 #include <string>
+#include <sstream>
+
 
 #pragma comment(lib, "Ws2_32.lib")
 
 #define PORT_NUMBER 7890
-#define RECV_SIZE   1024
-
-// ===================== packet management (Lab 05) =====================
+#define IP_ADDRESS  "127.0.0.1"
 #define MAX_PACKET_SIZE 1100
 #define MAX_ID_SIZE     32
 #define MAX_TEXT_LEN    500
+
+static SOCKET      g_Sock = INVALID_SOCKET;
+static std::string g_Input;              // what the user has typed so far
+static std::string g_Stream;             // received bytes not yet a full packet
+static int         g_MyID = -1;
+static bool        g_Running = true;
+
 
 // Builder: appends NAME=value or NAME="text". Returns new length, -1 if it won't fit.
 static int add_field(char Buf[], const char Field[])
@@ -141,381 +147,269 @@ bool packet_send(SOCKET Sock, const char ID[], const char Data[])
 		if ((R = send(Sock, P + Sent, Len - Sent, 0)) == SOCKET_ERROR) return false;
 	return Len >= 0;
 }
-// ===================== end of packet management =====================
 
-static std::map<SOCKET, std::string> g_Clients;             // session ID -> bytes not yet a packet
-static std::map<SOCKET, std::string> g_Room;                // session ID -> room name
-static std::map<std::string, SOCKET> g_RoomMaster;          // room -> master's session ID
-static std::map<std::string, std::string> g_RoomPass;       // room -> password
-static std::map<std::string, std::set<SOCKET>> g_RoomBan;   // room -> kicked session IDs
 
-static const char HELP_TEXT[] =
-"Commands:\n"
-"  /h, /help             show this help\n"
-"  /l, /list             list connected IDs\n"
-"  /w, /whisper ID msg   private message\n"
-"  /j, /join NAME [PASS] join or create a room\n"
-"  /r, /rooms            list rooms and user counts\n"
-"  /lobby, /leave        back to the lobby\n"
-"  /pass WORD | off      (master) set or remove room password\n"
-"  /kick ID, /unkick ID  (master) remove a user / let them back\n"
-"  /q, /quit             leave the chat\n"
-"Any other text is sent to your room.";
-
-// ------------------------------------------------------------- helpers
-// Fills Out with "ID=n" and returns it.
-static char* id_data(char Out[], int Id)
+// ------------------------------------------------------------ screen
+static void show_prompt()
 {
-	Out[0] = '\0';
-	packet_add_data(Out, "ID", Id);
-	return Out;
+	printf("> %s", g_Input.c_str());
+	fflush(stdout);
 }
 
-// Fills Out with "RES=SUCCESS" or "RES=FAIL REASON=...".
-static void add_result(char Out[], const char* Reason)
+// Prints a message without wrecking the line the user is typing.
+static void print_message(const std::string& Text)
 {
-	Out[0] = '\0';
-	packet_add_data(Out, "RES", Reason ? "FAIL" : "SUCCESS");
-	if (Reason) packet_add_data(Out, "REASON", Reason);
+	printf("\r%*s\r", (int)g_Input.size() + 2, "");   // wipe the prompt line
+	printf("%s\n", Text.c_str());
+	show_prompt();
 }
 
-static void broadcast(const char* PacketID, const char* Data, SOCKET Except = INVALID_SOCKET)
+static std::string get_text(const char* Data, const char* Name)
 {
-	for (auto& C : g_Clients)
-		if (C.first != Except) packet_send(C.first, PacketID, Data);
+	char Buf[MAX_PACKET_SIZE];
+	int  Size = sizeof(Buf);
+	packet_parser_data(Data, Name, Buf, Size);
+	return std::string(Buf, Size);
 }
 
-static void broadcast_room(const char* PacketID, const char* Data,
-	const std::string& Room, SOCKET Except = INVALID_SOCKET)
-{
-	for (auto& C : g_Clients)
-		if (C.first != Except && g_Room[C.first] == Room) packet_send(C.first, PacketID, Data);
-}
-
-static bool room_has_members(const std::string& Room)
-{
-	for (auto& R : g_Room)
-		if (R.second == Room) return true;
-	return false;
-}
-
-// Call AFTER 'Left' is no longer in the room.
-static void fix_master(const std::string& Room, SOCKET Left)
-{
-	auto M = g_RoomMaster.find(Room);
-	if (M == g_RoomMaster.end() || M->second != Left) return;
-	for (auto& C : g_Room)
-		if (C.second == Room)
-		{
-			char Out[MAX_PACKET_SIZE];
-			M->second = C.first;                          // next person becomes master
-			broadcast_room("MASTER", id_data(Out, (int)C.first), Room);
-			return;
-		}
-	g_RoomMaster.erase(M);                                // room is empty: forget it
-	g_RoomPass.erase(Room);
-	g_RoomBan.erase(Room);
-}
-
-static void send_error(SOCKET S, const char* Reason)
-{
-	char Out[MAX_PACKET_SIZE];
-	Out[0] = '\0';
-	packet_add_data(Out, "RES", "ERROR");
-	packet_add_data(Out, "REASON", Reason);
-	packet_send(S, "ERROR", Out);
-}
-
-static void remove_client(SOCKET S, fd_set& Master)
-{
-	if (!g_Clients.count(S)) return;
-	shutdown(S, SD_SEND);
-	closesocket(S);
-	FD_CLR(S, &Master);
-	g_Clients.erase(S);
-	std::string OldRoom = g_Room[S];
-	g_Room.erase(S);
-	fix_master(OldRoom, S);
-	for (auto& B : g_RoomBan) B.second.erase(S);         // Windows reuses socket numbers
-	printf("Client left: Session ID %d (%d connected)\n", (int)S, (int)g_Clients.size());
-
-	char Out[MAX_PACKET_SIZE];
-	broadcast("LEFT", id_data(Out, (int)S));
-}
-
-static void add_client(SOCKET C, fd_set& Master)
-{
-	FD_SET(C, &Master);
-	g_Clients[C] = "";
-	g_Room[C] = "lobby";
-	printf("New client: Session ID %d (%d connected)\n", (int)C, (int)g_Clients.size());
-
-	char Out[MAX_PACKET_SIZE];
-	packet_send(C, "WELCOME", id_data(Out, (int)C));                  // 1. welcome
-	for (auto& O : g_Clients)                                         // 2. who is here
-		if (O.first != C) packet_send(C, "ALREADY", id_data(Out, (int)O.first));
-	broadcast("NEWCON", id_data(Out, (int)C), C);                     // 3. tell the rest
-}
-
-// ------------------------------------------------------- packet handlers
-static void handle_chat(SOCKET S, const char* Data)
-{
-	char Text[MAX_PACKET_SIZE], Out[MAX_PACKET_SIZE];
-	int  Size = sizeof(Text);
-	packet_parser_data(Data, "TXT", Text, Size);
-	if (Size == 0) { send_error(S, "Empty message"); return; }
-	packet_clean_text(Text);
-
-	Out[0] = '\0';
-	packet_add_data(Out, "FROM", (int)S);
-	packet_add_data(Out, "TXT", Text);
-	broadcast_room("CHAT", Out, g_Room[S]);              // everyone in the room, sender too
-}
-
-static void handle_whisper(SOCKET S, const char* Data)
-{
-	int  To = packet_parser_data(Data, "TO");
-	char Text[MAX_PACKET_SIZE], Out[MAX_PACKET_SIZE];
-	int  Size = sizeof(Text);
-	packet_parser_data(Data, "TXT", Text, Size);
-
-	const char* Reason = NULL;
-	if (To <= 0 || Size == 0)              Reason = "Bad whisper format";
-	else if (To == (int)S)                 Reason = "You cannot whisper to yourself";
-	else if (!g_Clients.count((SOCKET)To)) Reason = "User not found";
-	else
-	{
-		packet_clean_text(Text);
-		Out[0] = '\0';
-		packet_add_data(Out, "FROM", (int)S);
-		packet_add_data(Out, "TXT", Text);
-		if (!packet_send((SOCKET)To, "WHISPER", Out)) Reason = "Send failed";
-	}
-	add_result(Out, Reason);
-	packet_add_data(Out, "TO", To);
-	packet_send(S, "WHISPRES", Out);
-}
-
-static void handle_list(SOCKET S)
-{
-	std::string Ids;
-	for (auto& C : g_Clients) Ids += (Ids.empty() ? "" : " ") + std::to_string((int)C.first);
-
-	char Out[MAX_PACKET_SIZE];
-	add_result(Out, NULL);
-	packet_add_data(Out, "IDS", Ids.c_str());
-	packet_send(S, "LIST", Out);
-}
-
-static void handle_help(SOCKET S)
-{
-	char Out[MAX_PACKET_SIZE];
-	Out[0] = '\0';
-	packet_add_data(Out, "TXT", HELP_TEXT);
-	packet_send(S, "HELP", Out);
-}
-
-// Room names and passwords: 1-16 letters, digits or _
-static bool valid_room_name(const char* Name)
-{
-	size_t Len = strlen(Name);
-	if (Len == 0 || Len > 16) return false;
-	for (size_t i = 0; i < Len; i++)
-		if (!isalnum((unsigned char)Name[i]) && Name[i] != '_') return false;
-	return true;
-}
-
-static void handle_join(SOCKET S, const char* Data)
-{
-	char Name[MAX_PACKET_SIZE], Pass[MAX_PACKET_SIZE], Out[MAX_PACKET_SIZE];
-	int  NameSize = sizeof(Name), PassSize = sizeof(Pass);
-	packet_parser_data(Data, "ROOM", Name, NameSize);
-	packet_parser_data(Data, "PASS", Pass, PassSize);
-
-	const char* Reason = NULL;
-	if (NameSize == 0 || !valid_room_name(Name))
-		Reason = "Room name must be 1-16 letters, digits or _";
-	else if (g_Room[S] == Name)
-		Reason = "You are already in that room";
-	else if (g_RoomBan.count(Name) && g_RoomBan[Name].count(S))
-		Reason = "You were kicked from that room";
-	else if (room_has_members(Name) && g_RoomPass.count(Name) &&
-		(PassSize == 0 || g_RoomPass[Name] != Pass))
-		Reason = "Wrong or missing password";
-
-	bool IsMaster = false;
-	if (!Reason)
-	{
-		bool        IsNew = !room_has_members(Name);
-		std::string Old = g_Room[S];
-
-		id_data(Out, (int)S);
-		broadcast_room("ROOMLEFT", Out, Old, S);
-		g_Room[S] = Name;
-		fix_master(Old, S);
-		if (IsNew && strcmp(Name, "lobby") != 0)
-		{
-			g_RoomMaster[Name] = S;
-			g_RoomPass.erase(Name);
-			IsMaster = true;
-		}
-		broadcast_room("ROOMJOIN", Out, Name, S);
-	}
-
-	add_result(Out, Reason);
-	if (!Reason)
-	{
-		packet_add_data(Out, "ROOM", Name);
-		packet_add_data(Out, "MASTER", IsMaster ? 1 : 0);
-	}
-	packet_send(S, "JOINRES", Out);
-}
-
-static void handle_setpass(SOCKET S, const char* Data)
-{
-	std::string Room = g_Room[S];
-	char Pass[MAX_PACKET_SIZE], Out[MAX_PACKET_SIZE];
-	int  PassSize = sizeof(Pass);
-	packet_parser_data(Data, "PASS", Pass, PassSize);
-	bool Remove = (PassSize == 0 || strcmp(Pass, "off") == 0);
-
-	const char* Reason = NULL;
-	if (Room == "lobby")                        Reason = "The lobby has no room master";
-	else if (g_RoomMaster[Room] != S)           Reason = "Only the room master can set a password";
-	else if (!Remove && !valid_room_name(Pass)) Reason = "Password must be 1-16 letters, digits or _";
-	else if (Remove)                            g_RoomPass.erase(Room);
-	else                                        g_RoomPass[Room] = Pass;
-
-	add_result(Out, Reason);
-	if (!Reason) packet_add_data(Out, "STATE", Remove ? "OFF" : "ON");
-	packet_send(S, "SETPASSRES", Out);
-}
-
-static void handle_kick(SOCKET S, const char* Data)
-{
-	int         Target = packet_parser_data(Data, "ID");
-	SOCKET      T = (SOCKET)Target;
-	std::string Room = g_Room[S];
-	char        Out[MAX_PACKET_SIZE];
-
-	const char* Reason = NULL;
-	if (Room == "lobby")              Reason = "The lobby has no room master";
-	else if (g_RoomMaster[Room] != S) Reason = "Only the room master can kick";
-	else if (Target <= 0)             Reason = "Bad user ID";
-	else if (Target == (int)S)        Reason = "You cannot kick yourself";
-	else if (!g_Room.count(T))        Reason = "User not found";
-	else if (g_Room[T] != Room)       Reason = "That user is not in your room";
-	else
-	{
-		g_RoomBan[Room].insert(T);
-		id_data(Out, Target);
-		broadcast_room("ROOMLEFT", Out, Room, T);       // room hears them go
-		g_Room[T] = "lobby";
-		broadcast_room("ROOMJOIN", Out, "lobby", T);    // lobby hears them arrive
-
-		Out[0] = '\0';
-		packet_add_data(Out, "ROOM", Room.c_str());
-		packet_add_data(Out, "BY", (int)S);
-		packet_send(T, "KICKED", Out);                  // tell the victim
-	}
-	add_result(Out, Reason);
-	packet_add_data(Out, "ID", Target);
-	packet_send(S, "KICKRES", Out);                     // answer to the master
-}
-
-static void handle_unkick(SOCKET S, const char* Data)
-{
-	int         Target = packet_parser_data(Data, "ID");
-	SOCKET      T = (SOCKET)Target;
-	std::string Room = g_Room[S];
-	char        Out[MAX_PACKET_SIZE];
-
-	const char* Reason = NULL;
-	if (Room == "lobby")              Reason = "The lobby has no room master";
-	else if (g_RoomMaster[Room] != S) Reason = "Only the room master can unkick";
-	else if (Target <= 0)             Reason = "Bad user ID";
-	else if (!g_RoomBan.count(Room) || !g_RoomBan[Room].count(T))
-		Reason = "That user is not banned from this room";
-	else
-	{
-		g_RoomBan[Room].erase(T);
-		if (g_Clients.count(T))
-		{
-			Out[0] = '\0';
-			packet_add_data(Out, "ROOM", Room.c_str());
-			packet_add_data(Out, "BY", (int)S);
-			packet_send(T, "UNKICKED", Out);            // tell them they may rejoin
-		}
-	}
-	add_result(Out, Reason);
-	packet_add_data(Out, "ID", Target);
-	packet_send(S, "UNKICKRES", Out);
-}
-
-static void handle_rooms(SOCKET S)
-{
-	std::map<std::string, int> Count;
-	for (auto& R : g_Room) Count[R.second]++;
-
-	std::string Txt;
-	for (auto& R : Count)
-		Txt += (Txt.empty() ? "" : " ") + R.first + "(" + std::to_string(R.second) + ")";
-
-	char Out[MAX_PACKET_SIZE];
-	add_result(Out, NULL);
-	packet_add_data(Out, "ROOMS", Txt.c_str());
-	packet_send(S, "ROOMS", Out);
-}
-
-// Returns false if the client was removed (so the caller stops using it).
-static bool handle_packet(SOCKET S, const char* Packet, fd_set& Master)
+// ------------------------------------------------- packets from the server
+static void handle_server_packet(const char* Packet)
 {
 	char ID[MAX_PACKET_SIZE], Data[MAX_PACKET_SIZE];
 	int  IDLen, DataLen;
+	if (packet_decode(Packet, ID, IDLen, Data, DataLen) < 0) return;
 
-	printf("[%d] <- %s\n", (int)S, Packet);
-	if (packet_decode(Packet, ID, IDLen, Data, DataLen) < 0) { send_error(S, "Bad packet"); return true; }
+	std::string Line;
 
-	if (!strcmp(ID, "CHAT"))    handle_chat(S, Data);
-	else if (!strcmp(ID, "WHISP"))   handle_whisper(S, Data);
-	else if (!strcmp(ID, "LIST"))    handle_list(S);
-	else if (!strcmp(ID, "HELP"))    handle_help(S);
-	else if (!strcmp(ID, "JOIN"))    handle_join(S, Data);
-	else if (!strcmp(ID, "ROOMS"))   handle_rooms(S);
-	else if (!strcmp(ID, "SETPASS")) handle_setpass(S, Data);
-	else if (!strcmp(ID, "KICK"))    handle_kick(S, Data);
-	else if (!strcmp(ID, "UNKICK"))  handle_unkick(S, Data);
-	else if (!strcmp(ID, "QUIT"))
+	if (strcmp(ID, "WELCOME") == 0)
 	{
-		char Out[MAX_PACKET_SIZE];
-		add_result(Out, NULL);
-		packet_send(S, "QUIT", Out);       // confirm to the quitter
-		remove_client(S, Master);          // also sends LEFT to the others
-		return false;
+		g_MyID = packet_parser_data(Data, "ID");
+		Line = "Welcome! Your ID is " + std::to_string(g_MyID) + "   (type /help for commands)";
 	}
-	else send_error(S, "Unknown packet");
-	return true;
+	else if (strcmp(ID, "ALREADY") == 0)
+		Line = std::to_string(packet_parser_data(Data, "ID")) + " is already connected";
+	else if (strcmp(ID, "NEWCON") == 0)
+		Line = "New Connection! ID is " + std::to_string(packet_parser_data(Data, "ID"));
+	else if (strcmp(ID, "LEFT") == 0)
+		Line = "ID " + std::to_string(packet_parser_data(Data, "ID")) + " has left";
+	else if (strcmp(ID, "CHAT") == 0)
+	{
+		int From = packet_parser_data(Data, "FROM");
+		Line = "[" + std::to_string(From) + (From == g_MyID ? " (you)" : "") + "] " +
+			get_text(Data, "TXT");
+	}
+	else if (strcmp(ID, "WHISPER") == 0)
+		Line = "[Whisper from " + std::to_string(packet_parser_data(Data, "FROM")) + "] " +
+		get_text(Data, "TXT");
+	else if (strcmp(ID, "WHISPRES") == 0)
+	{
+		std::string To = std::to_string(packet_parser_data(Data, "TO"));
+		if (get_text(Data, "RES") == "SUCCESS") Line = "Whisper sent to " + To;
+		else Line = "Whisper to " + To + " failed: " + get_text(Data, "REASON");
+	}
+	else if (strcmp(ID, "LIST") == 0)
+	{
+		std::istringstream In(get_text(Data, "IDS"));
+		std::string Tok;
+		Line = "Connected users:";
+		while (In >> Tok)
+		{
+			Line += " " + Tok;
+			if (atoi(Tok.c_str()) == g_MyID) Line += "(you)";
+		}
+	}
+	else if (strcmp(ID, "HELP") == 0)
+		Line = get_text(Data, "TXT");
+	else if (strcmp(ID, "QUIT") == 0)
+	{
+		Line = "You have left the chat. Bye!";
+		g_Running = false;
+	}
+	else if (strcmp(ID, "JOINRES") == 0)
+	{
+		if (get_text(Data, "RES") == "SUCCESS")
+		{
+			Line = "You joined room: " + get_text(Data, "ROOM");
+			if (packet_parser_data(Data, "MASTER") == 1)
+				Line += "  (you are the room master)";
+		}
+		else Line = "Could not join: " + get_text(Data, "REASON");
+	}
+	else if (strcmp(ID, "SETPASSRES") == 0)
+	{
+		if (get_text(Data, "RES") == "SUCCESS")
+			Line = "Room password is now " + get_text(Data, "STATE");
+		else Line = "Could not set password: " + get_text(Data, "REASON");
+	}
+	else if (strcmp(ID, "MASTER") == 0)
+	{
+		int M = packet_parser_data(Data, "ID");
+		Line = (M == g_MyID) ? "You are now the room master"
+			: "ID " + std::to_string(M) + " is now the room master";
+	}
+	else if (strcmp(ID, "ROOMJOIN") == 0)
+		Line = "ID " + std::to_string(packet_parser_data(Data, "ID")) + " joined this room";
+	else if (strcmp(ID, "ROOMLEFT") == 0)
+		Line = "ID " + std::to_string(packet_parser_data(Data, "ID")) + " left this room";
+	else if (strcmp(ID, "ROOMS") == 0)
+		Line = "Rooms: " + get_text(Data, "ROOMS");
+	else if (strcmp(ID, "KICKED") == 0)
+		Line = "You were kicked from room " + get_text(Data, "ROOM") + " by ID " +
+		std::to_string(packet_parser_data(Data, "BY")) + ". You are back in the lobby.";
+	else if (strcmp(ID, "KICKRES") == 0)
+	{
+		std::string Id = std::to_string(packet_parser_data(Data, "ID"));
+		if (get_text(Data, "RES") == "SUCCESS") Line = "Kicked ID " + Id;
+		else Line = "Could not kick: " + get_text(Data, "REASON");
+	}
+	else if (strcmp(ID, "UNKICKED") == 0)
+		Line = "ID " + std::to_string(packet_parser_data(Data, "BY")) + " allowed you back into room " +
+		get_text(Data, "ROOM") + ". Type /join " + get_text(Data, "ROOM") + " to return.";
+	else if (strcmp(ID, "UNKICKRES") == 0)
+	{
+		std::string Id = std::to_string(packet_parser_data(Data, "ID"));
+		if (get_text(Data, "RES") == "SUCCESS") Line = "ID " + Id + " may rejoin your room";
+		else Line = "Could not unkick: " + get_text(Data, "REASON");
+	}
+	else if (strcmp(ID, "ERROR") == 0)
+		Line = "Error: " + get_text(Data, "REASON");
+	else
+		return;   // unknown packet from server: ignore
+
+	print_message(Line);
+}
+
+// ------------------------------------------------- user input -> packets
+static void send_or_stop(const char* PacketID, const char* Data)
+{
+	if (!packet_send(g_Sock, PacketID, Data))
+	{
+		print_message("Send failed. Connection lost.");
+		g_Running = false;
+	}
+}
+
+static void handle_input_line(const std::string& Typed)
+{
+	// trim leading spaces
+	size_t First = Typed.find_first_not_of(' ');
+	if (First == std::string::npos) return;
+	std::string Line = Typed.substr(First);
+
+	char Out[MAX_PACKET_SIZE];
+	Out[0] = '\0';
+
+	if (Line[0] != '/')
+	{   // normal chat text
+		char Text[MAX_PACKET_SIZE];
+		strcpy_s(Text, sizeof(Text), Line.c_str());
+		packet_clean_text(Text);
+		packet_add_data(Out, "TXT", Text);
+		send_or_stop("CHAT", Out);
+		return;
+	}
+
+	// split "/command rest"
+	size_t Sp = Line.find(' ');
+	std::string Cmd = Line.substr(0, Sp);
+	std::string Rest = (Sp == std::string::npos) ? "" : Line.substr(Sp + 1);
+
+	if (Cmd == "/whisper" || Cmd == "/w")
+	{
+		char* End = NULL;
+		long  To = strtol(Rest.c_str(), &End, 10);
+		std::string Msg = End ? End : "";
+		size_t M = Msg.find_first_not_of(' ');
+		if (End == Rest.c_str() || M == std::string::npos)
+		{
+			print_message("Usage: /whisper SessionID message");
+			return;
+		}
+		char Text[MAX_PACKET_SIZE];
+		strcpy_s(Text, sizeof(Text), Msg.c_str() + M);
+		packet_clean_text(Text);
+		packet_add_data(Out, "TO", (int)To);
+		packet_add_data(Out, "TXT", Text);
+		send_or_stop("WHISP", Out);
+	}
+	else if (Cmd == "/list" || Cmd == "/l") send_or_stop("LIST", "");
+	else if (Cmd == "/quit" || Cmd == "/q") send_or_stop("QUIT", "");
+	else if (Cmd == "/help" || Cmd == "/h") send_or_stop("HELP", "");
+	else if (Cmd == "/rooms" || Cmd == "/r") send_or_stop("ROOMS", "");
+	else if (Cmd == "/join" || Cmd == "/j") // join a room
+	{
+		// turns what the user typed into a room name, and sends it to the server
+		std::istringstream In(Rest);
+		std::string Name, Pass;
+		In >> Name >> Pass;
+		if (Name.empty()) { print_message("Usage: /join roomname [password]"); return; }
+
+		char Text[MAX_PACKET_SIZE];
+		strcpy_s(Text, sizeof(Text), Name.c_str());
+		packet_clean_text(Text);
+		packet_add_data(Out, "ROOM", Text);
+		if (!Pass.empty())
+		{
+			strcpy_s(Text, sizeof(Text), Pass.c_str());
+			packet_clean_text(Text);
+			packet_add_data(Out, "PASS", Text);
+		}
+		send_or_stop("JOIN", Out);
+	}
+	else if (Cmd == "/pass") // set a room password
+	{
+		std::istringstream In(Rest);
+		std::string Pass;
+		In >> Pass;
+		if (Pass.empty()) { print_message("Usage: /pass word   (or /pass off)"); return; }
+
+		char Text[MAX_PACKET_SIZE];
+		strcpy_s(Text, sizeof(Text), Pass.c_str());
+		packet_clean_text(Text);
+		packet_add_data(Out, "PASS", Text);
+		send_or_stop("SETPASS", Out);
+	}
+	else if (Cmd == "/kick") // kick a user from the room
+	{
+		char* End = NULL;
+		long  Id = strtol(Rest.c_str(), &End, 10);
+		if (End == Rest.c_str()) { print_message("Usage: /kick SessionID"); return; }
+		packet_add_data(Out, "ID", (int)Id);
+		send_or_stop("KICK", Out);
+	}
+	else if (Cmd == "/unkick") // allow a user back into the room
+	{
+		char* End = NULL;
+		long  Id = strtol(Rest.c_str(), &End, 10);
+		if (End == Rest.c_str()) { print_message("Usage: /unkick SessionID"); return; }
+		packet_add_data(Out, "ID", (int)Id);
+		send_or_stop("UNKICK", Out);
+	}
+	else if (Cmd == "/lobby" || Cmd == "/leave")   // shortcut for /join lobby
+	{
+		packet_add_data(Out, "ROOM", "lobby");
+		send_or_stop("JOIN", Out);
+	}
+	else print_message("Unknown command. Type /help");
 }
 
 // ------------------------------------------------------------------ main
-static int fail(const char* What, SOCKET S)
-{
-	printf("%s error: %d\n", What, WSAGetLastError());
-	closesocket(S);
-	WSACleanup();
-	return 1;
-}
-
 int main(int argc, char** argv)
 {
-	int     Port = (argc == 2) ? atoi(argv[1]) : PORT_NUMBER;
+	const char* IPAddress = IP_ADDRESS;
+	int         Port = PORT_NUMBER;
+	if (argc >= 2) IPAddress = argv[1];
+	if (argc >= 3) Port = atoi(argv[2]);
+
 	WSADATA WsaData;
-	printf("Using port number : [%d]\n", Port);
+	if (WSAStartup(MAKEWORD(2, 2), &WsaData) != 0)
+	{
+		printf("WSAStartup() error!\n");
+		return 1;
+	}
 
-	if (WSAStartup(MAKEWORD(2, 2), &WsaData) != 0) { printf("WSAStartup() error!\n"); return 1; }
-
-	SOCKET ServerSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	if (ServerSocket == INVALID_SOCKET)
+	g_Sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (INVALID_SOCKET == g_Sock)
 	{
 		printf("socket() error: %d\n", WSAGetLastError());
 		WSACleanup();
@@ -525,57 +419,86 @@ int main(int argc, char** argv)
 	SOCKADDR_IN ServerAddr = {};
 	ServerAddr.sin_family = AF_INET;
 	ServerAddr.sin_port = htons((u_short)Port);
-	ServerAddr.sin_addr.s_addr = htonl(INADDR_ANY);
-	if (bind(ServerSocket, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr)) == SOCKET_ERROR)
-		return fail("bind()", ServerSocket);
-	if (listen(ServerSocket, SOMAXCONN) == SOCKET_ERROR)
-		return fail("listen()", ServerSocket);
-
-	fd_set ReadFds, TempFds;
-	FD_ZERO(&ReadFds);
-	FD_SET(ServerSocket, &ReadFds);
-	printf("Server is running. Waiting for clients...\n");
-
-	while (true)
+	if (inet_pton(AF_INET, IPAddress, &ServerAddr.sin_addr) != 1)
 	{
-		TempFds = ReadFds;
-		if (select(0, &TempFds, NULL, NULL, NULL) == SOCKET_ERROR)
-		{
-			printf("select() error: %d\n", WSAGetLastError());
-			break;
-		}
+		printf("Invalid IP address: %s\n", IPAddress);
+		closesocket(g_Sock);
+		WSACleanup();
+		return 1;
+	}
 
-		for (u_int i = 0; i < TempFds.fd_count; i++)
+	printf("Connecting to %s:%d ...\n", IPAddress, Port);
+	if (SOCKET_ERROR == connect(g_Sock, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr)))
+	{
+		printf("Unable to connect to server: %d\n", WSAGetLastError());
+		closesocket(g_Sock);
+		WSACleanup();
+		return 1;
+	}
+	printf("Connected.\n");
+	show_prompt();
+
+	while (g_Running)
+	{
+		if (_kbhit())
 		{
-			SOCKET Sock = TempFds.fd_array[i];
-			if (Sock == ServerSocket)
-			{   // new connection
-				SOCKET C = accept(ServerSocket, NULL, NULL);
-				if (C == INVALID_SOCKET) { printf("accept() error: %d\n", WSAGetLastError()); continue; }
-				if (ReadFds.fd_count >= FD_SETSIZE)
-				{   // fd_set is full: refuse politely
-					printf("Server full, refusing a connection.\n");
-					closesocket(C);
-					continue;
-				}
-				add_client(C, ReadFds);
+			int Ch = _getch();
+			if (Ch == 0 || Ch == 0xE0) { _getch(); continue; }   // arrow/function key: ignore
+
+			if (Ch == '\r' || Ch == '\n')
+			{
+				putchar('\n');
+				std::string Typed = g_Input;   // copy what was typed
+				g_Input.clear();               // clear BEFORE processing
+				handle_input_line(Typed);
+				printf("\r  \r");
+				if (g_Running) show_prompt();
 			}
-			else if (g_Clients.count(Sock))
-			{   // data from an existing client
-				char Buf[RECV_SIZE];
-				int  R = recv(Sock, Buf, RECV_SIZE, 0);
-				if (R <= 0) { remove_client(Sock, ReadFds); continue; }   // closed or error
+			else if (Ch == '\b')
+			{
+				if (!g_Input.empty()) { g_Input.pop_back(); printf("\b \b"); }
+			}
+			else if (Ch >= 32 && Ch < 127 && (int)g_Input.size() < MAX_TEXT_LEN)
+			{
+				g_Input.push_back((char)Ch);
+				putchar(Ch);
+			}
+		}
+		else
+		{
+			fd_set Fds;
+			FD_ZERO(&Fds);
+			FD_SET(g_Sock, &Fds);
+			TIMEVAL Timeout;
+			Timeout.tv_sec = 0;
+			Timeout.tv_usec = 10000;       // 10 ms
 
-				std::string& Stream = g_Clients[Sock];
-				Stream.append(Buf, R);
+			int Ready = select(0, &Fds, NULL, NULL, &Timeout);
+			if (SOCKET_ERROR == Ready)
+			{
+				print_message("select() error.");
+				break;
+			}
+			if (Ready > 0)
+			{
+				char Buf[1024];
+				int  N = recv(g_Sock, Buf, sizeof(Buf), 0);
+				if (N <= 0)
+				{
+					print_message("Connection to the server was closed.");
+					break;
+				}
+				g_Stream.append(Buf, N);
+
 				char Packet[MAX_PACKET_SIZE];
-				while (packet_extract(Stream, Packet, MAX_PACKET_SIZE) > 0)
-					if (!handle_packet(Sock, Packet, ReadFds)) break;   // client removed
+				while (packet_extract(g_Stream, Packet, MAX_PACKET_SIZE) > 0)
+					handle_server_packet(Packet);
 			}
 		}
 	}
 
-	closesocket(ServerSocket);
+	closesocket(g_Sock);
 	WSACleanup();
+	printf("\n");
 	return 0;
 }
