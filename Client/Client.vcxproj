@@ -19,11 +19,11 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="main.cpp" />
-    <ClCompile Include="packet.cpp" />
+    <ClCompile Include="Client.cpp" />
+    <ClCompile Include="packetClient.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="packet.h" />
+    <ClInclude Include="packetClient.h" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>17.0</VCProjectVersion>

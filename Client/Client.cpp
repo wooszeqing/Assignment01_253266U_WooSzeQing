@@ -6,7 +6,7 @@
 #include <string.h>
 #include <string>
 #include <sstream>
-#include "packet.h"
+#include "packetClient.h"
 
 #define PORT_NUMBER 7890
 #define IP_ADDRESS  "127.0.0.1"
